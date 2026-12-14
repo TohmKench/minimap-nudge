@@ -9,6 +9,7 @@
  *   npm run mock-game -- --mode ARAM           # check "Summoner's Rift only"
  *   npm run mock-game -- --end-after 120       # send GameEnd after 120 real seconds
  *   npm run mock-game -- --spectate            # a replay / spectated game (no active player)
+ *   npm run mock-game -- --client --replay     # a replay: client idle (phase None), game reports a player
  *
  * Client + game (also fakes the League client: lobby -> queue -> champ select -> game):
  *   npm run mock-game -- --client --league-dir C:\temp\fake-league [--position top] [--swap]
@@ -40,6 +41,7 @@ const PORT = Number(arg('port', 2999));
 const LEAGUE_DIR = arg('league-dir', path.join(os.tmpdir(), 'mock-league'));
 const BAN = Number(arg('ban', 107)); // what "you" ban if nothing is hovered when the ban locks (107 = Rengar)
 const SPECTATE = flag('spectate'); // the game is a replay/spectated one (no active player)
+const REPLAY = flag('replay'); // with --client: a replay runs while the client sits idle
 const SWAP = flag('swap'); // swap pick order with a teammate after bans
 const POSITION = arg('position', 'jungle'); // your assigned role in champ select (top/jungle/middle/bottom/utility, or "" for blind)
 const MAPS = { CLASSIC: 11, ARAM: 12, CHERRY: 30 };
@@ -54,7 +56,7 @@ const TIMELINE = [
   { until: 45, phase: 'GameStart' },
   { until: Infinity, phase: 'InProgress' },
 ];
-const GAME_STARTS_AT = CLIENT ? 45 : 0; // real seconds after launch
+const GAME_STARTS_AT = CLIENT && !REPLAY ? 45 : 0; // real seconds after launch
 
 // Throwaway self-signed cert for testing only (the real client also uses a self-signed cert).
 const tls = {
@@ -68,6 +70,7 @@ const gameRunning = () => elapsed() >= GAME_STARTS_AT;
 const gameTime = () => START + Math.max(0, elapsed() - GAME_STARTS_AT) * SPEED;
 const ended = () => END_AFTER > 0 && elapsed() - GAME_STARTS_AT >= END_AFTER;
 const clientPhase = () => {
+  if (REPLAY) return 'None';
   if (ended()) return 'EndOfGame';
   return TIMELINE.find((t) => elapsed() < t.until).phase;
 };

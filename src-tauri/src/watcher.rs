@@ -213,14 +213,19 @@ impl Watcher {
         let new_game = !self.in_game || rewound;
         if new_game {
             // The clock going backwards without the game closing is a replay being
-            // rewound (a real new game always restarts the game process, so the API
-            // drops out in between): it's still a replay, stay quiet.
-            let still_spectating = rewound && self.spectating;
+            // rewound: a game you're playing never goes back (a new game or a
+            // reconnect restarts the game process, so the API drops out in between).
+            let was_spectating = self.spectating;
             self.reset();
-            self.spectating = still_spectating;
             self.in_game = true;
             self.next_alert = next_alert_after(&s.phases, stats.game_time);
             events.push(Event::GameDetected { game_time: stats.game_time, mode: stats.game_mode.clone() });
+            if rewound {
+                self.spectating = true;
+                if !was_spectating {
+                    events.push(Event::Spectating(true));
+                }
+            }
         }
 
         self.game_time = Some(stats.game_time);
@@ -344,15 +349,17 @@ pub fn client_line(c: &ClientInfo) -> String {
     }
 }
 
-/// Replay or spectated game? The client saying you're in a game wins; otherwise
-/// a game with no local player is someone else's. `None` when neither could tell
-/// (a timeout, an error): keep what we had, so one failed check in a replay
-/// doesn't turn pings back on.
+/// Replay or spectated game? Asks the League client first: while you play a game
+/// its phase is InProgress (or GameStart/Reconnect); a replay runs while the
+/// client sits idle (phase None, or lobby, queue...). If the client can't say
+/// (not running, post-game), a game with no local player is someone else's.
+/// `None` when nothing could tell (a timeout, an error): keep what we had, so one
+/// failed check in a replay doesn't turn pings back on.
 pub async fn detect_spectating(client: &LeagueClient, lcu: &Lcu) -> Option<bool> {
     let phase = lcu.phase().await;
-    let active_player = match phase {
-        Some(ClientPhase::InProgress | ClientPhase::GameStart | ClientPhase::Reconnect | ClientPhase::Spectating) => None,
-        _ => client.has_active_player().await,
+    let active_player = match spectating_from(phase.as_ref(), None) {
+        Some(_) => None,
+        None => client.has_active_player().await,
     };
     spectating_from(phase.as_ref(), active_player)
 }
@@ -362,6 +369,15 @@ pub fn spectating_from(phase: Option<&ClientPhase>, active_player: Option<bool>)
     match phase {
         Some(ClientPhase::InProgress | ClientPhase::GameStart | ClientPhase::Reconnect) => Some(false),
         Some(ClientPhase::Spectating) => Some(true),
+        // a game is running but the client isn't in one: a replay
+        Some(
+            ClientPhase::None
+            | ClientPhase::Lobby
+            | ClientPhase::Matchmaking
+            | ClientPhase::ReadyCheck
+            | ClientPhase::ChampSelect,
+        ) => Some(true),
+        // client not running, post-game, or a phase we don't know: ask the game
         _ => active_player.map(|p| !p),
     }
 }
@@ -442,8 +458,9 @@ mod tests {
         w.apply(sr(100.0), None, &s, now);
         let ev = w.apply(sr(195.0), None, &s, now); // 15 s late
         assert!(matches!(ev[0], Event::SkippedLate { .. }));
-        let ev = w.apply(sr(20.0), None, &s, now); // clock went backwards -> new game
+        let ev = w.apply(sr(20.0), None, &s, now); // clock went backwards: a replay being rewound
         assert!(matches!(ev[0], Event::GameDetected { .. }));
+        assert_eq!(ev[1], Event::Spectating(true));
         assert_eq!(w.status(&s).next_alert, Some(180.0));
     }
 
@@ -582,6 +599,14 @@ mod tests {
         for t in [100.0, 180.5, 360.5] {
             assert_eq!(pings(&w.apply(sr(t), None, &s, now)), 0, "no ping after a rewind");
         }
+        // a rewind alone gives a replay away, even if no check caught it (2.6.1 log:
+        // a replay rewound to 2:03 played the 3:00 ping again)
+        let mut w = Watcher::new();
+        w.apply(sr(165.0), None, &s, now);
+        let ev = w.apply(sr(123.0), None, &s, now);
+        assert!(ev.contains(&Event::Spectating(true)));
+        assert_eq!(pings(&w.apply(sr(180.5), None, &s, now)), 0);
+        assert_eq!(w.status(&s).state, State::Spectating);
         // a check that couldn't tell changes nothing (poll_once skips `None`)
         assert_eq!(spectating_from(None, None), None);
         // the replay closes; a real game is detected fresh
@@ -597,10 +622,15 @@ mod tests {
         assert_eq!(spectating_from(Some(&P::InProgress), Some(false)), Some(false));
         assert_eq!(spectating_from(Some(&P::Reconnect), None), Some(false));
         assert_eq!(spectating_from(Some(&P::Spectating), Some(true)), Some(true));
-        // replays: the client isn't in a game, so ask the game for a local player
-        assert_eq!(spectating_from(Some(&P::Lobby), Some(false)), Some(true));
+        // replays run while the client is idle, even if the game reports a local
+        // player (2.6.1 log: replays with client phase None were never caught)
+        assert_eq!(spectating_from(Some(&P::None), Some(true)), Some(true));
+        assert_eq!(spectating_from(Some(&P::Lobby), None), Some(true));
+        assert_eq!(spectating_from(Some(&P::ChampSelect), Some(true)), Some(true));
+        // client not running / post-game: ask the game for a local player
         assert_eq!(spectating_from(None, Some(false)), Some(true));
-        assert_eq!(spectating_from(Some(&P::None), Some(true)), Some(false));
+        assert_eq!(spectating_from(None, Some(true)), Some(false));
+        assert_eq!(spectating_from(Some(&P::Other), Some(true)), Some(false));
         // nobody could tell (timeout, error): unknown, not "your game"
         assert_eq!(spectating_from(Some(&P::PostGame), None), None);
         assert_eq!(spectating_from(None, None), None);
