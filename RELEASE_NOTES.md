@@ -1,1 +1,1 @@
-Swapping pick order after banning no longer saves your teammate's ban as yours.
+No more reminder sounds while watching replays (including after rewinding). Auto-hover ban now remembers the right ban and role after a pick-order swap.
