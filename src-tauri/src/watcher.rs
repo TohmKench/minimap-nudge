@@ -132,7 +132,9 @@ impl Watcher {
         let new = info.as_ref().map(|c| c.phase.clone());
         let queue = info.as_ref().and_then(|c| c.queue.clone());
         match info.as_ref().map(|c| &c.phase) {
-            Some(ClientPhase::ChampSelect) => {
+            // Read once per champ select and kept: after a pick-order swap the client
+            // can report the role of the seat you swapped onto.
+            Some(ClientPhase::ChampSelect) if self.detected_role.is_none() || old != new => {
                 if let Some(p) = info.as_ref().and_then(|c| c.assigned_position.clone()) {
                     self.detected_role = Some(p);
                 }
@@ -207,12 +209,23 @@ impl Watcher {
             return events;
         };
 
-        let new_game = !self.in_game || self.game_time.is_some_and(|prev| stats.game_time + 5.0 < prev);
+        let rewound = self.in_game && self.game_time.is_some_and(|prev| stats.game_time + 5.0 < prev);
+        let new_game = !self.in_game || rewound;
         if new_game {
+            // The clock going backwards without the game closing is a replay being
+            // rewound: a game you're playing never goes back (a new game or a
+            // reconnect restarts the game process, so the API drops out in between).
+            let was_spectating = self.spectating;
             self.reset();
             self.in_game = true;
             self.next_alert = next_alert_after(&s.phases, stats.game_time);
             events.push(Event::GameDetected { game_time: stats.game_time, mode: stats.game_mode.clone() });
+            if rewound {
+                self.spectating = true;
+                if !was_spectating {
+                    events.push(Event::Spectating(true));
+                }
+            }
         }
 
         self.game_time = Some(stats.game_time);
@@ -336,15 +349,37 @@ pub fn client_line(c: &ClientInfo) -> String {
     }
 }
 
-/// Replay or spectated game? The client saying you're in a game wins; otherwise
-/// a game with no local player is someone else's.
-pub async fn detect_spectating(client: &LeagueClient, lcu: &Lcu) -> bool {
-    match lcu.phase().await {
-        Some(ClientPhase::InProgress | ClientPhase::GameStart | ClientPhase::Reconnect) => return false,
-        Some(ClientPhase::Spectating) => return true,
-        _ => {}
+/// Replay or spectated game? Asks the League client first: while you play a game
+/// its phase is InProgress (or GameStart/Reconnect); a replay runs while the
+/// client sits idle (phase None, or lobby, queue...). If the client can't say
+/// (not running, post-game), a game with no local player is someone else's.
+/// `None` when nothing could tell (a timeout, an error): keep what we had, so one
+/// failed check in a replay doesn't turn pings back on.
+pub async fn detect_spectating(client: &LeagueClient, lcu: &Lcu) -> Option<bool> {
+    let phase = lcu.phase().await;
+    let active_player = match spectating_from(phase.as_ref(), None) {
+        Some(_) => None,
+        None => client.has_active_player().await,
+    };
+    spectating_from(phase.as_ref(), active_player)
+}
+
+/// The decision behind `detect_spectating`, given the client phase and whether the game has a local player.
+pub fn spectating_from(phase: Option<&ClientPhase>, active_player: Option<bool>) -> Option<bool> {
+    match phase {
+        Some(ClientPhase::InProgress | ClientPhase::GameStart | ClientPhase::Reconnect) => Some(false),
+        Some(ClientPhase::Spectating) => Some(true),
+        // a game is running but the client isn't in one: a replay
+        Some(
+            ClientPhase::None
+            | ClientPhase::Lobby
+            | ClientPhase::Matchmaking
+            | ClientPhase::ReadyCheck
+            | ClientPhase::ChampSelect,
+        ) => Some(true),
+        // client not running, post-game, or a phase we don't know: ask the game
+        _ => active_player.map(|p| !p),
     }
-    client.has_active_player().await == Some(false)
 }
 
 /// One poll: ask the game (and, when not in one, the client), update the watcher.
@@ -363,7 +398,7 @@ pub async fn poll_once(
         !w.in_game() || w.end_check_due(now)
     };
     let ended = if check { Some(client.game_ended().await) } else { None };
-    let spectating = if check { Some(detect_spectating(client, lcu).await) } else { None };
+    let spectating = if check { detect_spectating(client, lcu).await } else { None };
     // The client's state only matters outside a game; skip those calls while playing.
     let client_info = if stats.is_none() { Some(lcu.snapshot().await) } else { None };
     let mut w = watcher.lock().unwrap();
@@ -423,8 +458,9 @@ mod tests {
         w.apply(sr(100.0), None, &s, now);
         let ev = w.apply(sr(195.0), None, &s, now); // 15 s late
         assert!(matches!(ev[0], Event::SkippedLate { .. }));
-        let ev = w.apply(sr(20.0), None, &s, now); // clock went backwards -> new game
+        let ev = w.apply(sr(20.0), None, &s, now); // clock went backwards: a replay being rewound
         assert!(matches!(ev[0], Event::GameDetected { .. }));
+        assert_eq!(ev[1], Event::Spectating(true));
         assert_eq!(w.status(&s).next_alert, Some(180.0));
     }
 
@@ -556,9 +592,62 @@ mod tests {
         assert_eq!(pings(&w.apply(sr(180.5), None, &s, now)), 0, "no ping in a replay");
         let st = w.status(&s);
         assert_eq!((st.state, st.line.as_str()), (State::Spectating, "Watching a replay or spectating · no pings"));
-        // a new (real) game resets it
+        // rewinding the replay is not a new game: still quiet
+        let ev = w.apply(sr(30.0), None, &s, now);
+        assert_eq!(pings(&ev), 0);
+        assert_eq!(w.status(&s).state, State::Spectating);
+        for t in [100.0, 180.5, 360.5] {
+            assert_eq!(pings(&w.apply(sr(t), None, &s, now)), 0, "no ping after a rewind");
+        }
+        // a rewind alone gives a replay away, even if no check caught it (2.6.1 log:
+        // a replay rewound to 2:03 played the 3:00 ping again)
+        let mut w = Watcher::new();
+        w.apply(sr(165.0), None, &s, now);
+        let ev = w.apply(sr(123.0), None, &s, now);
+        assert!(ev.contains(&Event::Spectating(true)));
+        assert_eq!(pings(&w.apply(sr(180.5), None, &s, now)), 0);
+        assert_eq!(w.status(&s).state, State::Spectating);
+        // a check that couldn't tell changes nothing (poll_once skips `None`)
+        assert_eq!(spectating_from(None, None), None);
+        // the replay closes; a real game is detected fresh
+        w.apply(None, None, &s, now);
         w.apply(sr(5.0), None, &s, now);
         assert_eq!(w.status(&s).state, State::Active);
+    }
+
+    #[test]
+    fn spectating_decision() {
+        use ClientPhase as P;
+        // the client knows you're playing / watching: that wins
+        assert_eq!(spectating_from(Some(&P::InProgress), Some(false)), Some(false));
+        assert_eq!(spectating_from(Some(&P::Reconnect), None), Some(false));
+        assert_eq!(spectating_from(Some(&P::Spectating), Some(true)), Some(true));
+        // replays run while the client is idle, even if the game reports a local
+        // player (2.6.1 log: replays with client phase None were never caught)
+        assert_eq!(spectating_from(Some(&P::None), Some(true)), Some(true));
+        assert_eq!(spectating_from(Some(&P::Lobby), None), Some(true));
+        assert_eq!(spectating_from(Some(&P::ChampSelect), Some(true)), Some(true));
+        // client not running / post-game: ask the game for a local player
+        assert_eq!(spectating_from(None, Some(false)), Some(true));
+        assert_eq!(spectating_from(None, Some(true)), Some(false));
+        assert_eq!(spectating_from(Some(&P::Other), Some(true)), Some(false));
+        // nobody could tell (timeout, error): unknown, not "your game"
+        assert_eq!(spectating_from(Some(&P::PostGame), None), None);
+        assert_eq!(spectating_from(None, None), None);
+    }
+
+    #[test]
+    fn role_is_kept_through_a_pick_order_swap() {
+        let s = settings();
+        let mut w = Watcher::new();
+        w.set_client(champ_select_as("bottom"));
+        // after a swap the client reports the other seat's role
+        w.set_client(champ_select_as("jungle"));
+        assert_eq!(w.status(&s).role.as_deref(), Some("bottom"));
+        // next champ select reads it again
+        w.set_client(client(ClientPhase::Lobby, Some(11)));
+        w.set_client(champ_select_as("jungle"));
+        assert_eq!(w.status(&s).role.as_deref(), Some("jungle"));
     }
 
     #[test]
